@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Short Link Resolver</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,'Helvetica Neue',Arial;margin:18px;background:#f7f7fb;color:#111}
+    .card{background:white;padding:16px;border-radius:12px;box-shadow:0 6px 18px rgba(20,20,40,0.06);max-width:720px;margin:12px auto}
+    input{width:100%;padding:10px;border-radius:8px;border:1px solid #ddd;margin-top:8px}
+    button{padding:10px 14px;border-radius:8px;border:0;background:#0b63ff;color:white;font-weight:600;cursor:pointer}
+    pre{background:#f1f5ff;padding:12px;border-radius:8px;overflow:auto}
+    a.result{display:inline-block;margin-top:8px;padding:8px 12px;border-radius:8px;background:#eef6ff;color:#0353d3;text-decoration:none}
+    .small{font-size:13px;color:#555}
+    .alt{background:#f3f3f4;border:1px solid #e4e4e7;padding:10px;border-radius:8px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Short Link Resolver (online)</h2>
+    <p class="small">Paste the short/dummy link below. The tool fetches the target page via a public CORS proxy and attempts to extract hidden/dynamic redirects without navigating you to the final destination.</p>
+
+    <label>Short link</label>
+    <input id="shortUrl" placeholder="https://lihi.cc/mFu67 or any short link"/>
+    <div style="display:flex;gap:8px;margin-top:10px">
+      <button id="resolveBtn">Resolve</button>
+      <select id="proxySel" title="Choose a proxy">
+        <option value="https://api.allorigins.win/raw?url=">AllOrigins (default)</option>
+        <option value="https://r.jina.ai/http://">jina.ai (text)</option>
+        <option value="https://r.jina.ai/http/">jina.ai (raw)</option>
+      </select>
+    </div>
+
+    <div id="output" style="margin-top:12px"></div>
+    <div class="alt small" style="margin-top:12px">
+      <strong>Notes:</strong>
+      <ul>
+        <li>This page fetches the target page through a public proxy; proxies may be rate-limited or occasionally down.</li>
+        <li>If the target page uses complex obfuscation (e.g., dynamically built URLs after many AJAX calls), the resolver might not find the ultimate link.</li>
+        <li>Do <em>not</em> paste links you don't trust. This resolver does not visit the final destination for you — it only parses HTML returned by a proxy.</li>
+      </ul>
+    </div>
+  </div>
+
+<script>
+async function resolveLink() {
+  const out = document.getElementById('output');
+  out.innerHTML = '<p class="small">Resolving…</p>';
+  const short = document.getElementById('shortUrl').value.trim();
+  if (!short) { out.innerHTML = '<p style="color:#b00">Enter a short link first.</p>'; return; }
+
+  // choose proxy
+  const proxy = document.getElementById('proxySel').value;
+  const fetchUrl = proxy + encodeURIComponent(short);
+
+  try {
+    const r = await fetch(fetchUrl, {mode:'cors'});
+    if (!r.ok) {
+      out.innerHTML = '<p style="color:#b00">Proxy fetch failed — status ' + r.status + '</p>';
+      return;
+    }
+    const text = await r.text();
+
+    // search strategies
+    const candidates = new Map();
+
+    // 1) meta refresh
+    const meta = text.match(/<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["']?([^"'>]+)["']?[^>]*>/i);
+    if (meta) {
+      // content may contain "0; url=..."
+      const cm = meta[1].match(/url\s*=\s*([^;]+)/i);
+      if (cm) candidates.set('meta refresh', cm[1].trim());
+    }
+
+    // 2) window.location / location.href / location.replace / window.location.assign
+    const jsRegex = /(?:window\.)?location(?:\.href|\.replace|\.assign)?\s*=\s*['"]([^'"]+)['"]/ig;
+    let m;
+    while ((m = jsRegex.exec(text)) !== null) {
+      candidates.set('js location', m[1]);
+    }
+
+    // 3) direct anchor tags with wa.me or http
+    const anchorRegex = /<a[^>]*href=(["'])(.*?)\1/ig;
+    while ((m = anchorRegex.exec(text)) !== null) {
+      const href = m[2];
+      if (href.startsWith('http') || href.startsWith('//') || href.startsWith('wa.me') || href.startsWith('whatsapp')) {
+        candidates.set('anchor: ' + href.slice(0,60), href);
+      }
+    }
+
+    // 4) look for common redirect function calls e.g., window.open('...')
+    const openRegex = /window\.open\(\s*['"]([^'"]+)['"]/ig;
+    while ((m = openRegex.exec(text)) !== null) {
+      candidates.set('window.open', m[1]);
+    }
+
+    // 5) look for wa.me directly in text
+    const wa = text.match(/https?:\/\/wa\.me\/\d+/g);
+    if (wa) for (const w of wa) candidates.set('wa.me', w);
+
+    // 6) Any other URLs in JS strings
+    const jsUrlRegex = /['"](https?:\/\/[^'"]{10,400})['"]/ig;
+    let count = 0;
+    while ((m = jsUrlRegex.exec(text)) !== null && count < 40) {
+      const url = m[1];
+      // avoid adding the original short URL itself
+      if (!url.includes(short)) candidates.set('js-string-'+count, url);
+      count++;
+    }
+
+    if (candidates.size === 0) {
+      out.innerHTML = '<p class="small">No obvious redirect target found in the fetched HTML. The page may generate the destination dynamically after additional network calls or use obfuscation.</p><pre>'+escapeHtml(text.substring(0,1500))+'...</pre>';
+      return;
+    }
+
+    // display results in order of detection
+    let htmlOut = '<p class="small">Possible redirect/original links found:</p><ul>';
+    let idx = 0;
+    for (const [k,v] of candidates.entries()) {
+      let href = v;
+      // fix protocol-relative urls
+      if (href.startsWith('//')) href = window.location.protocol + href;
+      // show clean display
+      htmlOut += '<li><strong>' + escapeHtml(k) + '</strong>: <a class="result" target="_blank" rel="noreferrer noopener" href="' + escapeHtml(href) + '">' + escapeHtml(href) + '</a> <button data-href="'+escapeHtml(href)+'" style="margin-left:8px" onclick="copyLink(this)">Copy</button></li>';
+      idx++;
+    }
+    htmlOut += '</ul>';
+    out.innerHTML = htmlOut;
+
+  } catch (err) {
+    out.innerHTML = '<p style="color:#b00">Error: ' + escapeHtml(String(err)) + '</p>';
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, function(m){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];});
+}
+
+function copyLink(btn){
+  const h = btn.getAttribute('data-href');
+  if (!h) return;
+  navigator.clipboard.writeText(h).then(()=>{
+    btn.textContent = 'Copied!';
+    setTimeout(()=>btn.textContent='Copy',1200)
+  }).catch(()=>{ alert('Copy failed — long press the link to copy manually.') });
+}
+
+document.getElementById('resolveBtn').addEventListener('click', resolveLink);
+document.getElementById('shortUrl').addEventListener('keydown', function(e){ if(e.key==='Enter') resolveLink(); });
+</script>
+</body>
+</html>
